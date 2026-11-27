@@ -7,7 +7,7 @@ import { html, render, useState, useEffect, useRef } from 'https://cdn.jsdelivr.
 import { auth, db, onAuthStateChanged, signInWithEmailAndPassword, signOut, collection, doc, getDoc, getDocs, setDoc, addDoc, updateDoc, deleteDoc, query, where, Bytes } from './firebase.js';
 import * as M from './motore.js';
 
-const VERSIONE = '2.6 · 15/11/2026';
+const VERSIONE = '3.3 · 27/11/2026';
 const numIt = v => { const n = Number(String(v ?? '').trim().replace(/\s/g, '').replace(',', '.')); return isFinite(n) && String(v ?? '').trim() !== '' ? n : null; };
 
 // ---------- foto del pasto: rimpicciolite sul telefono (800 px) e tenute nel diario ----------
@@ -32,6 +32,12 @@ async function salvaFoto(dataUrl) {
 async function fotoUrl(id) {
   const s = await getDoc(doc(db, 'foto', id)); if (!s.exists()) return null;
   const f = s.data(); return `data:${f.mime};base64,${f.bytes.toBase64()}`;
+}
+// 27/11: la miniatura di ogni pasto sta in una collezione a parte (stesso id del pasto), così Greg non se la ritrova nel diario.
+async function salvaMini(id, data, mini) { // mini = dataUrl oppure Bytes
+  if (!id || !mini) return;
+  const bytes = typeof mini === 'string' ? Bytes.fromBase64String(mini.split(',')[1]) : mini;
+  await setDoc(doc(db, 'miniature', id), { data, bytes, ts: Date.now() }).catch(() => {});
 }
 async function aggiornaGiorno(data, campi) { await setDoc(doc(db, 'giorni', data), { data, aggiornato: Date.now(), ...campi }, { merge: true }); }
 
@@ -260,12 +266,14 @@ async function avviaDigiunoDaUltimoPasto(pasti) {
 }
 /** Salva un pasto fatto di una o più voci. Ritorna l'id (la ricevuta). */
 async function salvaPasto(data, voci, extra = {}) {
+  const { mini, ...resto } = extra;
   await chiudiDigiunoSeServe(data);
   const somma = k => { const v = voci.map(x => x[k]).filter(x => x != null); return v.length ? Math.round(v.reduce((a, b) => a + b, 0)) : null; };
   const fonti = [...new Set(voci.map(x => x.fonte).filter(Boolean))];
   const ref = await addDoc(collection(db, 'pasti'), { data, ora: M.oraRoma(), descrizione: voci.map(x => x.descrizione).join(' + ').slice(0, 300),
     kcal: somma('kcal') || 0, proteine: somma('proteine'), carboidrati: somma('carboidrati'), grassi: somma('grassi'),
-    fonte: fonti.length === 1 ? fonti[0] : 'misto', aderenza: 'piano', foto: [], ts: Date.now(), origine: 'fasttrack', ...extra });
+    fonte: fonti.length === 1 ? fonti[0] : 'misto', aderenza: 'piano', foto: [], ts: Date.now(), origine: 'fasttrack', ...resto });
+  if (mini) await salvaMini(ref.id, data, mini);
   return ref.id;
 }
 /** Tra i miei: se c'è già (stesso nome o stesso codice a barre) aumenta l'uso, altrimenti lo aggiunge. */
@@ -304,9 +312,11 @@ const miniUrl = m => m ? `data:image/jpeg;base64,${typeof m.toBase64 === 'functi
 
 // ---------- 📷 CHIEDI A GREG: la foto va al server di AZienda (a pagamento, ~1–2 centesimi) ----------
 const URL_GREG = (location.hostname === 'localhost' || location.hostname === '127.0.0.1') ? 'http://localhost:4321/api/fasttrack/foto' : 'https://azienda-tau.vercel.app/api/fasttrack/foto';
-async function chiediGreg(foto, tipo) {
+// 27/11: la richiesta può essere foto, testo dettato, tutti e due, o la correzione a voce di una risposta.
+async function chiediGreg(q) {
   const t = await auth.currentUser.getIdToken();
-  const r = await fetch(URL_GREG, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + t }, body: JSON.stringify({ images: [foto], tipo: tipo || '' }) });
+  const corpo = { images: q.foto ? [q.foto] : [], tipo: q.tipo || '', testo: q.testo || '', precedente: q.precedente || null, correzione: q.correzione || '' };
+  const r = await fetch(URL_GREG, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + t }, body: JSON.stringify(corpo) });
   const j = await r.json().catch(() => ({ error: 'risposta non leggibile' }));
   if (!r.ok || j.error) throw new Error(j.error || 'errore ' + r.status);
   return j;
@@ -320,34 +330,45 @@ function Porzioni({ f, setF }) {
 const Fiducia = ({ a }) => { const p = { alta: ['●●●', 'Sicuro'], media: ['●●○', 'Abbastanza sicuro'], bassa: ['●○○', 'Da verificare'] }[a] || ['●●○', 'Abbastanza sicuro'];
   return html`<span class="fiducia ${a === 'bassa' ? 'bassa' : ''}"><span aria-hidden="true">${p[0]}</span> ${p[1]}</span>`; };
 
+// 27/11: sotto ogni risposta una riga «Non torna? Dillo a Greg» (scrivi o detta) che rifà la stima con la correzione;
+// il menu propone 3–4 scelte e se ne possono prendere più d'una (es. primo + contorno).
 function GregSheet({ greg, setGreg, n, aggiorna, onCorreggi }) {
   const [frase, setFrase] = useState(0); const [f, setF] = useState(1); const [lavoro, setLavoro] = useState(false); const [err, setErr] = useState('');
+  const [corr, setCorr] = useState(''); const [sel, setSel] = useState([]);
   useEffect(() => { if (greg.stato !== 'attesa') return; setFrase(0); const t = setInterval(() => setFrase(x => (x + 1) % FRASI_ATTESA.length), 4000); return () => clearInterval(t); }, [greg.stato, greg.ts]);
+  useEffect(() => { setF(1); setSel([]); setCorr(''); setErr(''); setLavoro(false); }, [greg.ts]);
   const chiudi = () => setGreg(g => g.stato === 'attesa' ? { ...g, aperto: false } : null);
   const r = greg.risposta || {};
   const residuo = n ? n.residuo : null;
-  const salvaFotoDiario = async () => { const a = await ridimensiona(greg.foto, 800, 0.72); return a ? [await salvaFoto(a)] : []; };
+  const foto = greg.foto;
+  const salvaFotoDiario = async () => { if (!foto) return []; const a = await ridimensiona(foto, 800, 0.72); return a ? [await salvaFoto(a)] : []; };
+  const miniFoto = async () => foto ? await ridimensiona(foto, 240, 0.7) : null;
   const salvaPiatto = async () => {
     setLavoro(true); setErr('');
     try {
       const p = r.piatto || {}; const k = x => x != null ? Math.round(x * f) : null;
       const desc = p.descrizione + (f !== 1 ? ` (porzione ${f === 0.5 ? '½' : '1½'})` : '');
-      const foto = await salvaFotoDiario();
-      await salvaPasto(M.oggiRoma(), [{ descrizione: desc, kcal: k(p.kcal), proteine: k(p.proteine_g), carboidrati: k(p.carboidrati_g), grassi: k(p.grassi_g), fonte: 'greg_foto' }], { foto, affidabilita: p.affidabilita || null });
-      const mini = await ridimensiona(greg.foto, 240, 0.7);
-      await ricordaCibo({ nome: p.nome || nomeBreve(p.descrizione), kcalPezzo: p.kcal, protPezzo: p.proteine_g ?? null, carboPezzo: p.carboidrati_g ?? null, grassiPezzo: p.grassi_g ?? null, pezzo: 'porzione', fonte: 'Greg (foto)', mini: mini ? Bytes.fromBase64String(mini.split(',')[1]) : null });
+      const [fotoIds, mini] = [await salvaFotoDiario(), await miniFoto()];
+      await salvaPasto(M.oggiRoma(), [{ descrizione: desc, kcal: k(p.kcal), proteine: k(p.proteine_g), carboidrati: k(p.carboidrati_g), grassi: k(p.grassi_g), fonte: foto ? 'greg_foto' : 'greg_testo' }], { foto: fotoIds, affidabilita: p.affidabilita || null, mini });
+      await ricordaCibo({ nome: p.nome || nomeBreve(p.descrizione), kcalPezzo: p.kcal, protPezzo: p.proteine_g ?? null, carboPezzo: p.carboidrati_g ?? null, grassiPezzo: p.grassi_g ?? null, pezzo: 'porzione', fonte: foto ? 'Greg (foto)' : 'Greg (dettato)', mini: mini ? Bytes.fromBase64String(mini.split(',')[1]) : null });
       setGreg(null); aggiorna();
     } catch (e) { setErr('Non salvato: ' + (e?.message || e)); setLavoro(false); }
   };
-  const prendi = async s => {
+  const scelte = r.scelte || [];
+  const presi = sel.map(i => scelte[i]).filter(Boolean);
+  const kcalPresi = presi.reduce((a, s) => a + (s.kcal || 0), 0);
+  const tocca = i => setSel(v => v.includes(i) ? v.filter(x => x !== i) : [...v, i]);
+  const prendiScelte = async () => {
+    if (!presi.length) return;
     setLavoro(true); setErr('');
     try {
-      const foto = await salvaFotoDiario();
-      await salvaPasto(M.oggiRoma(), [{ descrizione: `${s.nome}${s.porzione ? ` (${s.porzione})` : ''}`, kcal: tondo(s.kcal), proteine: tondo(s.proteine_g), carboidrati: tondo(s.carboidrati_g), grassi: tondo(s.grassi_g), fonte: 'greg_consiglio' }], { foto });
+      const [fotoIds, mini] = [await salvaFotoDiario(), await miniFoto()];
+      await salvaPasto(M.oggiRoma(), presi.map(s => ({ descrizione: `${s.nome}${s.porzione ? ` (${s.porzione})` : ''}`, kcal: tondo(s.kcal), proteine: tondo(s.proteine_g), carboidrati: tondo(s.carboidrati_g), grassi: tondo(s.grassi_g), fonte: 'greg_consiglio' })), { foto: fotoIds, mini });
       setGreg(null); aggiorna();
     } catch (e) { setErr('Non salvato: ' + (e?.message || e)); setLavoro(false); }
   };
-  const rimanda = tipo => avviaGreg(setGreg, greg.foto, tipo);
+  const rimanda = tipo => avviaGreg(setGreg, { foto, testo: greg.testo, tipo });
+  const ricalcola = e => { e?.preventDefault(); const c = corr.trim(); if (!c) return; avviaGreg(setGreg, { foto, testo: greg.testo, precedente: r, correzione: c }); };
   const dataDa = g => { const o = M.oggiRoma(); if (!g || g === 'oggi') return o; if (g === 'ieri') return M.addGiorni(o, -1); return /^\d{4}-\d{2}-\d{2}$/.test(g) && g <= o ? g : o; };
   const salvaAttivita = async () => {
     setLavoro(true); setErr('');
@@ -372,85 +393,154 @@ function GregSheet({ greg, setGreg, n, aggiorna, onCorreggi }) {
       setGreg(null); aggiorna();
     } catch (e) { setErr('Non salvato: ' + (e?.message || e)); setLavoro(false); }
   };
+  const fotoPiccola = foto ? html`<img class="foto-risposta" src=${foto} alt="la tua foto" />` : null;
+  const detto = greg.testo || greg.correzione ? html`<p class="detto">${greg.testo ? html`Hai detto: «${greg.testo}»` : null}${greg.correzione ? html`${greg.testo ? html`<br/>` : null}Correzione: «${greg.correzione}»` : null}</p>` : null;
+  const correggi = html`<form class="correggi" onSubmit=${ricalcola}>
+      <p class="piccolo">Non torna? Dillo a Greg, scrivendo o col microfono della tastiera</p>
+      <div class="riga-scrivi"><textarea rows="2" value=${corr} onInput=${e => setCorr(e.target.value)} placeholder=${r.tipo === 'scelta' ? 'es. ho preso la seconda, mezza porzione' : 'es. la pasta era 120 g, senza olio'} aria-label="Correzione per Greg"></textarea>
+      <button class="secondario" disabled=${!corr.trim()}>Ricalcola</button></div></form>`;
   let corpo;
-  if (greg.stato === 'attesa') corpo = html`<div class="attesa"><img src=${greg.foto} alt="la tua foto" /><div class="velo-attesa"><p role="status">${FRASI_ATTESA[frase]}</p><div class="barra-attesa"><div></div></div>
-      ${Date.now() - greg.ts > 20000 ? html`<p class="piccolo-bianco">Ci mette più del solito…</p>` : null}</div></div>
-    <p class="piccolo">Puoi chiudere: la risposta la ritrovi in Oggi.</p>`;
-  else if (greg.stato === 'errore') corpo = html`<img class="foto-risposta" src=${greg.foto} alt="la tua foto" /><p class="errore" role="alert">${greg.errore}</p>
-    <div class="azioni"><button class="primario" onClick=${() => rimanda(greg.tipo)}>Riprova</button><button class="secondario" onClick=${() => { setGreg(null); onCorreggi(null); }}>Scrivi a mano</button></div>`;
+  if (greg.stato === 'attesa') corpo = foto ? html`<div class="attesa"><img src=${foto} alt="la tua foto" /><div class="velo-attesa"><p role="status">${FRASI_ATTESA[frase]}</p><div class="barra-attesa"><div></div></div>
+      ${Date.now() - greg.ts > 20000 ? html`<p class="piccolo-bianco">Ci mette più del solito…</p>` : null}</div></div>${detto}
+    <p class="piccolo">Puoi chiudere: la risposta la ritrovi in Oggi.</p>`
+    : html`${detto}<p class="piccolo" role="status">${greg.correzione ? 'Rifaccio i conti…' : 'Faccio i conti…'}</p><div class="barra-attesa chiara"><div></div></div><p class="piccolo">Puoi chiudere: la risposta la ritrovi in Oggi.</p>`;
+  else if (greg.stato === 'errore') corpo = html`${fotoPiccola}${detto}<p class="errore" role="alert">${greg.errore}</p>
+    <div class="azioni"><button class="primario" onClick=${() => avviaGreg(setGreg, greg.q)}>Riprova</button><button class="secondario" onClick=${() => { setGreg(null); onCorreggi(null); }}>Scrivi a mano</button></div>`;
   else if (r.tipo === 'piatto' && r.piatto) {
     const p = r.piatto; const kcal = Math.round((p.kcal || 0) * f);
-    corpo = html`<div class="risposta-piatto"><img class="foto-risposta" src=${greg.foto} alt="la tua foto" />
+    corpo = html`<div class="risposta-piatto">${fotoPiccola}
         <div><p class="desc-grande">${p.descrizione}</p><p class="kcal-grande">~ ${M.kcalTxt(kcal)} kcal</p><${Fiducia} a=${p.affidabilita} /></div></div>
+      ${detto}
       ${p.domanda ? html`<p class="stima bassa">${p.domanda}</p>` : null}
       <p class="piccolo">Porzione</p><${Porzioni} f=${f} setF=${setF} />
       ${residuo != null ? html`<p class="dopo">Dopo questo restano <b>${M.kcalTxt(residuo - kcal)}</b> kcal</p>` : null}
       ${r.nota ? html`<p class="nota-greg">💬 ${r.nota}</p>` : null}
+      ${correggi}
       <${Errore} e=${err} />
       <div class="fondo-sheet"><button class="primario largo" disabled=${lavoro} onClick=${salvaPiatto}>${lavoro ? 'Salvo…' : 'Salva il pasto'}</button></div>
-      <div class="link-riga"><button class="link" onClick=${() => { const p2 = { descrizione: p.descrizione, kcal: kcal, proteine: tondo((p.proteine_g ?? 0) * f), carboidrati: tondo((p.carboidrati_g ?? 0) * f), grassi: tondo((p.grassi_g ?? 0) * f), fonte: 'greg_foto' }; setGreg(null); onCorreggi(p2, greg.foto); }}>✏️ Correggi</button>
-        <button class="link" onClick=${() => rimanda('scelta')}>Era una vetrina o un menu?</button></div>`;
-  } else if (r.tipo === 'scelta' && r.scelte?.length) {
-    corpo = html`<p class="piccolo">Greg consiglia${residuo != null ? html` · te ne restano <b>${M.kcalTxt(residuo)}</b>` : ''}</p>
-      <ul class="scelte">${r.scelte.map((s, i) => html`<li class=${i === 0 ? 'prima' : ''}><div class="riga"><b>${s.nome}</b><span>~ ${M.kcalTxt(s.kcal || 0)}</span></div>
-        ${s.porzione ? html`<p class="piccolo">${s.porzione}${residuo != null ? ` · ne restano ${M.kcalTxt(residuo - (s.kcal || 0))}` : ''}</p>` : null}
-        ${s.perche ? html`<p class="perche">${s.perche}</p>` : null}
-        <button class=${i === 0 ? 'primario largo' : 'secondario largo'} disabled=${lavoro} onClick=${() => prendi(s)}>Prendo questa</button></li>`)}</ul>
+      <div class="link-riga"><button class="link" onClick=${() => { const p2 = { descrizione: p.descrizione, kcal: kcal, proteine: tondo((p.proteine_g ?? 0) * f), carboidrati: tondo((p.carboidrati_g ?? 0) * f), grassi: tondo((p.grassi_g ?? 0) * f), fonte: foto ? 'greg_foto' : 'greg_testo' }; setGreg(null); onCorreggi(p2, foto); }}>✏️ Scrivi tu i numeri</button>
+        ${foto ? html`<button class="link" onClick=${() => rimanda('scelta')}>Era una vetrina o un menu?</button>` : null}</div>`;
+  } else if (r.tipo === 'scelta' && scelte.length) {
+    corpo = html`<p class="piccolo">Tocca quello che prendi, anche più di uno${residuo != null ? html` · te ne restano <b>${M.kcalTxt(residuo)}</b>` : ''}</p>
+      ${detto}
+      <ul class="scelte">${scelte.map((s, i) => { const on = sel.includes(i); return html`<li><button class="scelta" aria-pressed=${on} onClick=${() => tocca(i)}>
+        <div class="riga"><b class="con-ico"><span class="spunta-tonda">${on ? html`<${Ico} n="ok" />` : null}</span>${s.nome}</b><span>~ ${M.kcalTxt(s.kcal || 0)}</span></div>
+        ${s.porzione || i === 0 ? html`<p class="piccolo">${s.porzione || ''}${i === 0 ? html`${s.porzione ? ' · ' : ''}<b class="consigliata">la migliore per oggi</b>` : null}</p>` : null}
+        ${s.perche ? html`<p class="perche">${s.perche}</p>` : null}</button></li>`; })}</ul>
       ${r.evita ? html`<p class="avviso">⚠ Meglio evitare: ${r.evita}</p>` : null}
       ${r.nota ? html`<p class="nota-greg">💬 ${r.nota}</p>` : null}
+      ${correggi}
       <${Errore} e=${err} />
-      <div class="link-riga"><button class="link" onClick=${() => rimanda('piatto')}>Era il mio piatto?</button></div>`;
+      <div class="fondo-sheet"><button class="primario largo" disabled=${lavoro || !presi.length} onClick=${prendiScelte}>${lavoro ? 'Salvo…' : presi.length ? `Salva il pasto · ${M.kcalTxt(kcalPresi)} kcal${residuo != null ? ` (ne restano ${M.kcalTxt(residuo - kcalPresi)})` : ''}` : 'Tocca cosa prendi'}</button></div>
+      ${foto ? html`<div class="link-riga"><button class="link" onClick=${() => rimanda('piatto')}>Era il mio piatto?</button></div>` : null}`;
   } else if (r.tipo === 'attivita' && r.attivita) {
     const a = r.attivita; const g = dataDa(a.giorno);
-    corpo = html`<div class="risposta-piatto"><img class="foto-risposta" src=${greg.foto} alt="la tua foto" />
+    corpo = html`<div class="risposta-piatto">${fotoPiccola}
         <div><p class="desc-grande">Attività ${g === M.oggiRoma() ? 'di oggi' : 'del ' + M.dataBreve(g)}</p><p class="piccolo">${a.fonte || ''}</p></div></div>
       <div class="tre">${a.passi ? html`<div><b>${M.kcalTxt(a.passi)}</b><span>passi</span></div>` : null}${a.kcal_attive ? html`<div><b>${M.kcalTxt(a.kcal_attive)}</b><span>kcal attive</span></div>` : null}${a.km ? html`<div><b>${String(M.r1(a.km)).replace('.', ',')}</b><span>km</span></div>` : null}${a.minuti ? html`<div><b>${a.minuti}</b><span>minuti</span></div>` : null}</div>
       ${a.kcal_macchina ? html`<p class="piccolo">Il tapis roulant segna ${M.kcalTxt(a.kcal_macchina)} kcal: non le conto, di solito sono sovrastimate e l'attività non si aggiunge al budget.</p>` : null}
       ${r.nota ? html`<p class="nota-greg">💬 ${r.nota}</p>` : null}
+      ${correggi}
       <${Errore} e=${err} />
       <div class="fondo-sheet"><button class="primario largo" disabled=${lavoro} onClick=${salvaAttivita}>${lavoro ? 'Salvo…' : "Salva nell'attività"}</button></div>`;
   } else if (r.tipo === 'peso' && r.peso) {
-    corpo = html`<div class="risposta-piatto"><img class="foto-risposta" src=${greg.foto} alt="la tua foto" /><div><p class="desc-grande">Pesata di oggi</p><p class="kcal-grande">${M.kgTxt(Number(r.peso.kg) || 0)} kg</p></div></div>
+    corpo = html`<div class="risposta-piatto">${fotoPiccola}<div><p class="desc-grande">Pesata di oggi</p><p class="kcal-grande">${M.kgTxt(Number(r.peso.kg) || 0)} kg</p></div></div>
       <p class="piccolo">${M.giornoSettimana(M.oggiRoma()) === 'sab' ? 'È sabato: salvandola parte il bilancio della settimana.' : 'La singola pesata oscilla: conta la tendenza.'}</p>
+      ${correggi}
       <${Errore} e=${err} />
       <div class="fondo-sheet"><button class="primario largo" disabled=${lavoro} onClick=${salvaPeso}>${lavoro ? 'Salvo…' : 'Salva la pesata'}</button></div>`;
-  } else corpo = html`<img class="foto-risposta" src=${greg.foto} alt="la tua foto" /><p>Greg non riesce a leggere la foto: rifalla con più luce, più vicino.</p>
-    ${r.nota ? html`<p class="nota-greg">💬 ${r.nota}</p>` : null}`;
-  return html`<${Sheet} titolo=${greg.stato === 'attesa' ? 'Greg guarda…' : r.tipo === 'scelta' ? 'Cosa prendere' : r.tipo === 'attivita' ? 'Attività' : r.tipo === 'peso' ? 'Bilancia' : 'Il tuo piatto'} onClose=${chiudi}>${corpo}<//>`;
+  } else corpo = html`${fotoPiccola}${detto}<p>${foto ? 'Greg non riesce a leggere la foto: rifalla con più luce, più vicino, oppure diglielo qui sotto.' : 'Greg non ha capito: riprova con parole tue qui sotto.'}</p>
+    ${r.nota ? html`<p class="nota-greg">💬 ${r.nota}</p>` : null}${correggi}`;
+  return html`<${Sheet} titolo=${greg.stato === 'attesa' ? (foto ? 'Greg guarda…' : 'Greg ascolta…') : r.tipo === 'scelta' ? 'Cosa prendere' : r.tipo === 'attivita' ? 'Attività' : r.tipo === 'peso' ? 'Bilancia' : 'Il tuo piatto'} onClose=${chiudi}>${corpo}<//>`;
 }
 
 /** Scatto → foto rimpicciolita → Greg. Il tasto non può partire due volte: una richiesta alla volta. */
 let gregInCorso = false;
-async function avviaGreg(setGreg, foto, tipo) {
-  if (gregInCorso) return; gregInCorso = true;
+async function avviaGreg(setGreg, q) {
+  if (gregInCorso) return false; gregInCorso = true;
   const ts = Date.now();
-  setGreg({ stato: 'attesa', foto, tipo, ts, aperto: true });
-  try { const risposta = await chiediGreg(foto, tipo); setGreg(g => g && g.ts === ts ? { ...g, stato: 'pronta', risposta } : g); }
+  setGreg({ stato: 'attesa', foto: q.foto || null, testo: q.testo || '', tipo: q.tipo || '', correzione: q.correzione || '', q, ts, aperto: true });
+  try { const risposta = await chiediGreg(q); setGreg(g => g && g.ts === ts ? { ...g, stato: 'pronta', risposta } : g); }
   catch (e) { setGreg(g => g && g.ts === ts ? { ...g, stato: 'errore', errore: 'Greg non ha risposto: ' + (e?.message || e) + '. Non hai pagato nulla se non è arrivata risposta.' } : g); }
   finally { gregInCorso = false; }
+  return true;
 }
 
-// 17/11 (facilitatore): i tasti foto stanno sopra la piega da soli; la riga «piatto, vetrina, menu…» è tolta (Paolo la sa).
-function TastiFoto({ setGreg }) {
+// 27/11: in cima a Oggi si scrive o si detta (microfono della tastiera dell'iPhone) cosa mangi, e Greg stima.
+// Se scrivi e poi fai la foto, il testo parte insieme alla foto (le quantità dette valgono più della stima).
+// Foto a 1568 px (prima 1024): una pagina di menu intera si legge tutta.
+function Detta({ setGreg, onCerca }) {
+  const [t, setT] = useState('');
+  const manda = async q => { if (await avviaGreg(setGreg, q)) setT(''); };
   const scatto = async e => {
     const file = e.target.files && e.target.files[0]; e.target.value = ''; if (!file) return;
-    const foto = await rimpicciolisci(file, 1024, 0.8); if (!foto) { alert('La foto non si legge.'); return; }
-    avviaGreg(setGreg, foto, '');
+    const foto = await rimpicciolisci(file, 1568, 0.82); if (!foto) { alert('La foto non si legge.'); return; }
+    manda({ foto, testo: t.trim() });
   };
-  return html`<div class="tasti-foto">
+  const stima = e => { e?.preventDefault(); if (t.trim()) manda({ testo: t.trim() }); };
+  return html`<section class="card detta">
+    <form onSubmit=${stima}><textarea rows="2" value=${t} onInput=${e => setT(e.target.value)} placeholder="Cosa mangi? Scrivi o detta col microfono" aria-label="Cosa mangi: scrivi o detta"></textarea>
+      ${t.trim() ? html`<button class="primario largo">Stima con Greg</button><p class="piccolo">Oppure fai la foto: il testo parte insieme.</p>` : null}</form>
+    <div class="tasti-foto">
       <label class="tasto-foto"><input type="file" accept="image/*" capture="environment" onChange=${scatto} /><${Ico} n="camera" /> Fotografa</label>
       <label class="tasto-rullino"><input type="file" accept="image/*" onChange=${scatto} /><${Ico} n="rullino" /> Rullino</label>
-    </div>`;
-}
-function Piatti({ onVoce, onCerca, tick }) {
-  const [piatti, setPiatti] = useState([]); const [tutti, setTutti] = useState(false);
-  useEffect(() => { getDocs(collection(db, 'preferiti')).then(s => setPiatti(s.docs.map(d => ({ id: d.id, ...d.data() })).filter(x => x.mini).sort(piuUsati))).catch(() => {}); }, [tick]);
-  const frequenti = tutti ? piatti : piatti.slice(0, 6);
-  return html`<section class="card">
-    ${frequenti.length ? html`<h3>I tuoi piatti <small class="nota-titolo">gratis</small></h3><div class="fotine">${frequenti.map(x => html`<button onClick=${() => onVoce(x)}><img src=${miniUrl(x.mini)} alt="" /><span>${x.nome.length > 22 ? x.nome.slice(0, 21) + '…' : x.nome}</span><small>${M.kcalTxt(x.kcalPezzo ?? x.kcal100 ?? 0)}</small></button>`)}</div>` : null}
-    ${piatti.length > 6 ? html`<button class="link" onClick=${() => setTutti(!tutti)}>${tutti ? 'Mostra i primi 6' : `Vedi tutti (${piatti.length})`}</button>` : null}
-    <button class="link con-ico" onClick=${onCerca}><${Ico} n="cerca" /> Cerca o scrivi</button>
+    </div>
+    <button class="link con-ico" onClick=${onCerca}><${Ico} n="cerca" /> Cerca nei tuoi cibi o nelle etichette</button>
   </section>`;
+}
+// 27/11: l'archivio dei pasti, giorno per giorno, tutti con la miniatura (niente «vedi tutti»).
+// Tocchi un pasto di un altro giorno e lo rimetti in quello di oggi.
+const nomeGiorno = (d, oggi) => d === M.addGiorni(oggi, -1) ? 'Ieri' : M.dataBreve(d);
+function Archivio({ tick, onApri }) {
+  const [giorni, setGiorni] = useState(7); const [righe, setRighe] = useState(null); const [mini, setMini] = useState({});
+  useEffect(() => { let vivo = true; (async () => {
+    const oggi = M.oggiRoma(); const da = M.addGiorni(oggi, -giorni);
+    const [p, m] = await Promise.all([getDocs(query(collection(db, 'pasti'), where('data', '>=', da))), getDocs(query(collection(db, 'miniature'), where('data', '>=', da)))]);
+    const pasti = p.docs.map(d => ({ id: d.id, ...d.data() })).filter(x => x.data < oggi).sort((a, b) => b.data.localeCompare(a.data) || String(a.ora || '').localeCompare(String(b.ora || '')));
+    const mm = {}; m.docs.forEach(d => { mm[d.id] = miniUrl(d.data().bytes); });
+    const perGiorno = []; for (const x of pasti) { const g = perGiorno[perGiorno.length - 1]; if (g && g.data === x.data) g.pasti.push(x); else perGiorno.push({ data: x.data, pasti: [x] }); }
+    if (!vivo) return; setRighe(perGiorno); setMini(mm);
+    // I pasti fotografati prima del 27/11 non hanno la miniatura: la ricavo una volta dalla foto del diario.
+    for (const x of pasti) {
+      if (!vivo) return; if (mm[x.id] || !x.foto?.length) continue;
+      const u = await fotoUrl(x.foto[0]).catch(() => null); if (!u) continue;
+      const s = await ridimensiona(u, 240, 0.7); if (!s) continue;
+      await salvaMini(x.id, x.data, s); if (vivo) setMini(v => ({ ...v, [x.id]: s }));
+    }
+  })().catch(() => vivo && setRighe([])); return () => { vivo = false; }; }, [tick, giorni]);
+  const oggi = M.oggiRoma();
+  return html`<section class="card"><h3>I giorni scorsi</h3>
+    <p class="piccolo">Tocca un pasto per rimetterlo in quello di oggi.</p>
+    ${!righe ? html`<p class="caricamento">Carico…</p>` : !righe.length ? html`<p class="piccolo">Ancora niente: qui compaiono i pasti dei giorni prima.</p>`
+      : righe.map(g => html`<h4 class="giorno-archivio"><span>${nomeGiorno(g.data, oggi)}</span><small>${M.kcalTxt(g.pasti.reduce((a, x) => a + (Number(x.kcal) || 0), 0))} kcal</small></h4>
+        <div class="fotine">${g.pasti.map(x => html`<button onClick=${() => onApri(x, mini[x.id] || null)}>
+          ${mini[x.id] ? html`<img src=${mini[x.id]} alt="" loading="lazy" />` : html`<span class="senza-foto" aria-hidden="true"><${Ico} n="posate" /></span>`}
+          <span>${x.ora ? html`<small class="ora-fotina">${x.ora}</small> ` : null}${nomeBreve(x.descrizione)}</span><small>${M.kcalTxt(x.kcal || 0)} kcal</small></button>`)}</div>`)}
+    ${righe && giorni < 60 ? html`<button class="link" onClick=${() => setGiorni(x => x + 7)}>Mostra altri 7 giorni</button>` : null}
+  </section>`;
+}
+function RifaiSheet({ p, mini, n, onClose, aggiorna, onModifica }) {
+  const [f, setF] = useState(1); const [grande, setGrande] = useState(null); const [lavoro, setLavoro] = useState(false); const [err, setErr] = useState('');
+  useEffect(() => { if (p.foto?.length) fotoUrl(p.foto[0]).then(setGrande).catch(() => {}); }, []);
+  const k = x => x != null ? Math.round(x * f) : null; const kcal = k(p.kcal) || 0;
+  const aggiungi = async () => {
+    setLavoro(true); setErr('');
+    try {
+      const desc = String(p.descrizione || '').replace(/ \(porzione [½1]+\)$/, '') + (f !== 1 ? ` (porzione ${f === 0.5 ? '½' : '1½'})` : '');
+      await salvaPasto(M.oggiRoma(), [{ descrizione: desc, kcal, proteine: k(p.proteine), carboidrati: k(p.carboidrati), grassi: k(p.grassi), fonte: 'rifatto' }], { mini, copiaDi: p.id, affidabilita: p.affidabilita || null });
+      aggiorna(); onClose();
+    } catch (e) { setErr('Non salvato: ' + (e?.message || e)); setLavoro(false); }
+  };
+  return html`<${Sheet} titolo=${`${nomeGiorno(p.data, M.oggiRoma())}${p.ora ? ' alle ' + p.ora : ''}`} onClose=${onClose}>
+    ${grande || mini ? html`<img class="foto-grande" src=${grande || mini} alt="foto del pasto" />` : null}
+    <p class="desc-grande">${p.descrizione}</p>
+    <p class="piccolo">Porzione</p><${Porzioni} f=${f} setF=${setF} />
+    <p class="grande-medio">= ${M.kcalTxt(kcal)} kcal</p>
+    ${n ? html`<p class="dopo">Dopo questo oggi restano <b>${M.kcalTxt(n.residuo - kcal)}</b> kcal</p>` : null}
+    <${Errore} e=${err} />
+    <div class="fondo-sheet"><button class="primario largo" disabled=${lavoro} onClick=${aggiungi}>${lavoro ? 'Salvo…' : 'Mettilo nei pasti di oggi'}</button></div>
+    <div class="link-riga"><button class="link" onClick=${onModifica}>Modifica o elimina quel pasto</button></div>
+  <//>`;
 }
 // 17/11 (facilitatore): digiuno e acqua sopra la piega, in una striscia; il digiuno completo resta più giù.
 function Striscia({ dig, acquaL, acqua }) {
@@ -525,7 +615,7 @@ function PastoSheet({ pasto, data, onClose, aggiorna, iniziale, fotoIniziale }) 
   const ricorda = async v => { const x = v._voce; if (!x) return; if (x.id) await setDoc(doc(db, 'preferiti', x.id), { usi: (x.usi || 0) + 1, ultimo: Date.now() }, { merge: true }); else await ricordaCibo({ nome: x.nome, kcal100: x.kcal100, prot100: x.prot100, carbo100: x.carbo100, grassi100: x.grassi100, porzioneG: x.porzioneG, codice: x.codice, fonte: x.fonte }); };
   const salvaVoci = async tutte => {
     setLavoro(true); setErr('');
-    try { for (const v of tutte) await ricorda(v); await salvaPasto(data, tutte.map(({ _voce, ...r }) => r)); aggiorna(); onClose(); }
+    try { for (const v of tutte) await ricorda(v); const mini = tutte.map(v => v._voce?.mini).find(Boolean) || null; await salvaPasto(data, tutte.map(({ _voce, ...r }) => r), { mini }); aggiorna(); onClose(); }
     catch (x) { setErr('Non salvato: ' + (x?.message || x)); setLavoro(false); }
   };
   const salvaModulo = async () => {
@@ -539,13 +629,14 @@ function PastoSheet({ pasto, data, onClose, aggiorna, iniziale, fotoIniziale }) 
       else {
         const foto = fotoIniziale ? [await salvaFoto(await ridimensiona(fotoIniziale, 800, 0.72))] : [];
         await chiudiDigiunoSeServe(data);
-        await addDoc(collection(db, 'pasti'), { data, ...campi, foto, ts: Date.now(), origine: 'fasttrack' });
+        const ref = await addDoc(collection(db, 'pasti'), { data, ...campi, foto, ts: Date.now(), origine: 'fasttrack' });
+        if (fotoIniziale) await salvaMini(ref.id, data, await ridimensiona(fotoIniziale, 240, 0.7));
         if (salvaMiei) await ricordaCibo({ nome: campi.descrizione, kcalPezzo: campi.kcal, protPezzo: campi.proteine, carboPezzo: campi.carboidrati, grassiPezzo: campi.grassi, pezzo: 'porzione', fonte: 'a mano' });
       }
       aggiorna(); onClose();
     } catch (x) { setErr('Non salvato: ' + (x?.message || x)); setLavoro(false); }
   };
-  const elimina = async () => { if (!confirm('Eliminare questo pasto?')) return; await deleteDoc(doc(db, 'pasti', pasto.id)); for (const id of pasto.foto || []) await deleteDoc(doc(db, 'foto', id)).catch(() => {}); await riapriDigiunoSeServe(pasto.data); aggiorna(); onClose(); };
+  const elimina = async () => { if (!confirm('Eliminare questo pasto?')) return; await deleteDoc(doc(db, 'pasti', pasto.id)); for (const id of pasto.foto || []) await deleteDoc(doc(db, 'foto', id)).catch(() => {}); await deleteDoc(doc(db, 'miniature', pasto.id)).catch(() => {}); await riapriDigiunoSeServe(pasto.data); aggiorna(); onClose(); };
   const apriGemini = () => { try { navigator.clipboard.writeText(DOMANDA_GEMINI); } catch {} window.open('https://gemini.google.com/app', '_blank'); };
   const leggiG = () => { const r = leggiGemini(gT); if (!r) { setErr('Non trovo le kcal: incolla la riga che inizia con FASTTRACK.'); return; } setErr(''); setF(x => ({ ...x, descrizione: r.descrizione, kcal: String(r.kcal), proteine: r.proteine != null ? String(r.proteine) : '', carboidrati: r.carboidrati != null ? String(r.carboidrati) : '', grassi: r.grassi != null ? String(r.grassi) : '', fonte: 'gemini_app' })); setModo('mano'); };
   const voceRiga = (x, extra) => html`<li><button onClick=${() => setScelta(x)}>${x.mini ? html`<img class="mini-riga" src=${miniUrl(x.mini)} alt="" />` : null}<span>${x.nome}</span><small>${x.kcalPezzo != null ? `${M.kcalTxt(x.kcalPezzo)} kcal/${x.pezzo || 'pz'}` : `${M.kcalTxt(x.kcal100)} kcal/100 g`}</small></button>${extra || null}</li>`;
@@ -605,12 +696,13 @@ function AttivitaSheet({ data, g, onClose, aggiorna }) {
 function Oggi({ tick, aggiorna, greg, setGreg }) {
   const data = M.oggiRoma();
   const [n0, setN] = useState(null); const [dig, setDig] = useState(null); const [s, setS] = useState(null); const [err, setErr] = useState('');
-  const [sheet, setSheet] = useState(null);
+  const [sheet, setSheet] = useState(null); const [miniOggi, setMiniOggi] = useState({});
   useEffect(() => { (async () => {
     try {
-      const [a, b, c] = await Promise.all([M.numeri(data), M.statoDigiuno(), M.sfida(data)]);
+      const [a, b, c, m] = await Promise.all([M.numeri(data), M.statoDigiuno(), M.sfida(data), getDocs(query(collection(db, 'miniature'), where('data', '==', data))).catch(() => null)]);
       if (await digiunoDelMattino(b, a.pasti)) { aggiorna(); return; }
-      setN(a); setDig(b); setS(c); setErr('');
+      const mm = {}; m?.docs.forEach(d => { mm[d.id] = miniUrl(d.data().bytes); });
+      setN(a); setDig(b); setS(c); setMiniOggi(mm); setErr('');
     } catch (e) { setErr('Dati non raggiungibili: ' + (e?.message || e)); }
   })(); }, [tick]);
   if (err) return html`<${Errore} e=${err} />`;
@@ -627,29 +719,30 @@ function Oggi({ tick, aggiorna, greg, setGreg }) {
   const g = n.giorno || {};
   // 17/11: tre tasti; si somma ai centesimi (al decimo 0,25 diventava 0,3 e due bicchieri facevano 0,6)
   const acqua = async l => { await aggiornaGiorno(data, { acquaL: Math.round(((g.acquaL || 0) + l) * 100) / 100 }); aggiorna(); };
-  const salvaVoceRapida = async v => { setSheet({ tipo: 'salvo' }); await setDoc(doc(db, 'preferiti', v._voce.id), { usi: (v._voce.usi || 0) + 1, ultimo: Date.now() }, { merge: true }); const { _voce, ...r } = v; await salvaPasto(data, [r]); setSheet(null); aggiorna(); };
+  const salvaVoceRapida = async v => { setSheet({ tipo: 'salvo' }); await setDoc(doc(db, 'preferiti', v._voce.id), { usi: (v._voce.usi || 0) + 1, ultimo: Date.now() }, { merge: true }); const { _voce, ...r } = v; await salvaPasto(data, [r], { mini: _voce.mini || null }); setSheet(null); aggiorna(); };
   return html`
     <${Budget} n=${n} s=${s} onSfida=${() => setSheet({ tipo: 'sfida' })} />
     ${greg && !greg.aperto ? html`<button class="banner-greg" onClick=${() => setGreg(x => ({ ...x, aperto: true }))}>${greg.stato === 'attesa' ? 'Greg sta guardando la foto…' : 'Greg ha risposto · apri'}</button>` : null}
-    <${TastiFoto} setGreg=${setGreg} />
+    <${Detta} setGreg=${setGreg} onCerca=${() => setSheet({ tipo: 'pasto' })} />
     <${Striscia} dig=${dig} acquaL=${g.acquaL} acqua=${acqua} />
     <${Consiglio} lista=${consigli} />
-    <${Piatti} tick=${tick} onVoce=${x => setSheet({ tipo: 'voce', voce: x })} onCerca=${() => setSheet({ tipo: 'pasto' })} />
     <section class="card"><h3>Pasti di oggi</h3>
       ${n.pasti.length ? html`<ul class="pasti">${n.pasti.map(p => html`<li><button onClick=${() => setSheet({ tipo: 'pasto', pasto: p })}>
-          <span class="ora">${p.ora || ''}</span><span class="desc">${p.descrizione}${p.aderenza === 'sgarro' ? html` <em class="sgarro">sgarro</em>` : ''}</span><b>${M.kcalTxt(p.kcal)}</b></button></li>`)}</ul>`
-        : html`<p class="piccolo">Ancora nessun pasto: fotografa o tocca un tuo piatto qui sopra.</p>`}
+          ${miniOggi[p.id] ? html`<img class="mini-riga" src=${miniOggi[p.id]} alt="" />` : html`<span class="mini-riga vuota" aria-hidden="true"><${Ico} n="posate" /></span>`}<span class="ora">${p.ora || ''}</span><span class="desc">${p.descrizione}${p.aderenza === 'sgarro' ? html` <em class="sgarro">sgarro</em>` : ''}</span><b>${M.kcalTxt(p.kcal)}</b></button></li>`)}</ul>`
+        : html`<p class="piccolo">Ancora nessun pasto: detta, fotografa o rimetti un pasto dei giorni scorsi (più giù).</p>`}
     </section>
     <${Digiuno} stato=${dig} aggiorna=${aggiorna} />
     <section class="card"><div class="riga"><h3>Attività</h3><button class="link" onClick=${() => setSheet({ tipo: 'attivita' })}>Modifica</button></div>
       <div class="tre due"><div><b>${g.passi != null ? M.kcalTxt(g.passi) : '—'}</b><span>passi</span></div><div><b>${g.kcalAttive != null ? M.kcalTxt(g.kcalAttive) : '—'}</b><span>kcal attive</span></div></div>
     </section>
+    <${Archivio} tick=${tick} onApri=${(p, mini) => setSheet({ tipo: 'rifai', p, mini })} />
     ${greg && greg.aperto ? html`<${GregSheet} greg=${greg} setGreg=${setGreg} n=${n} aggiorna=${aggiorna} onCorreggi=${(v, foto) => setSheet({ tipo: 'pasto', iniziale: v || { descrizione: '', kcal: '', fonte: 'a_mano' }, foto })} />` : null}
     ${sheet?.tipo === 'voce' ? html`<${Sheet} titolo="Il tuo piatto" onClose=${() => setSheet(null)}><${Quantita} voce=${sheet.voce} onSalva=${salvaVoceRapida} onAnnulla=${() => setSheet(null)} /><//>` : null}
     ${sheet?.tipo === 'salvo' ? html`<p class="caricamento">Salvo…</p>` : null}
-    ${sheet?.tipo === 'pasto' ? html`<${PastoSheet} pasto=${sheet.pasto} iniziale=${sheet.iniziale} fotoIniziale=${sheet.foto} data=${data} onClose=${() => setSheet(null)} aggiorna=${aggiorna} />` : null}
+    ${sheet?.tipo === 'pasto' ? html`<${PastoSheet} pasto=${sheet.pasto} iniziale=${sheet.iniziale} fotoIniziale=${sheet.foto} data=${sheet.data || data} onClose=${() => setSheet(null)} aggiorna=${aggiorna} />` : null}
     ${sheet?.tipo === 'attivita' ? html`<${AttivitaSheet} data=${data} g=${n.giorno} onClose=${() => setSheet(null)} aggiorna=${aggiorna} />` : null}
     ${sheet?.tipo === 'sfida' && s ? html`<${SfidaSheet} s=${s} onClose=${() => setSheet(null)} />` : null}
+    ${sheet?.tipo === 'rifai' ? html`<${RifaiSheet} p=${sheet.p} mini=${sheet.mini} n=${n} onClose=${() => setSheet(null)} aggiorna=${aggiorna} onModifica=${() => setSheet({ tipo: 'pasto', pasto: sheet.p, data: sheet.p.data })} />` : null}
     ${sheet?.tipo === 'giorno' ? html`<${GiornoSheet} data=${sheet.data} onClose=${() => setSheet(null)} aggiorna=${aggiorna} />` : null}`;
 }
 
@@ -825,7 +918,9 @@ function Altro({ tick, aggiorna }) {
       <p class="piccolo">Su questo telefono ci sono ${(vecchi.weightHistory || []).length} pesate e ${(vecchi.fastingHistory || []).length} digiuni completati della versione precedente.</p>
       <button class="secondario largo" onClick=${importa}>Importali nel database</button></section>` : null}
     <section class="card"><h3>Come funziona</h3><ul class="conti">
-      <li><b>📷 Fotografa</b>: piatto, vetrina o menu vanno a <b>Greg</b> (circa 1–2 centesimi a foto). Il piatto stimato resta tra i tuoi con la fotina: la volta dopo lo tocchi e non paghi.</li>
+      <li><b>Scrivi o detta</b> in cima a Oggi cosa mangi, oppure <b>📷 fotografa</b> piatto, vetrina o menu: stima <b>Greg</b> (circa 1–2 centesimi). Se non torna, glielo dici sotto la risposta e ricalcola.</li>
+      <li>Dal <b>menu</b> Greg propone 3–4 piatti: tocchi quelli che prendi, anche più di uno.</li>
+      <li><b>I giorni scorsi</b>, in fondo a Oggi: tutti i pasti con la miniatura. Ne tocchi uno e lo rimetti oggi, gratis.</li>
       <li><b>🔎 Cerca o scrivi</b> è gratis: prima i tuoi cibi, poi le <b>etichette</b> (Open Food Facts, per nome o codice a barre: lo scrivi o lo <b>inquadri</b>). C'è anche Gemini incollato, gratuito.</li>
       <li>Tutti i conti li fa il codice: obiettivo mai sotto il basale, l'attività non si somma al budget, ritaratura il sabato sul calo reale.</li>
       <li>Passi e calorie attive arrivano la sera col Comando rapido dell'iPhone.</li>

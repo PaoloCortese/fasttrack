@@ -234,6 +234,31 @@
     .riga-acqua { border-top: 1px solid var(--linea); padding-top: 10px; margin-top: 4px; }
     .riga-acqua b { font-variant-numeric: tabular-nums; }
     .versione { text-align: center; color: var(--testo-2); font-size: 12px; }
+    /* 27/11: dettatura, correzione a voce, scelte multiple dal menu, archivio dei giorni scorsi */
+    .detta form textarea { resize: none; margin-bottom: 10px; }
+    .detta form .piccolo { margin: 6px 0 10px; text-align: center; }
+    .detta form button.primario { margin-bottom: 0; }
+    .detto { margin: 10px 0 0; font-size: 14px; color: var(--testo-2); font-style: italic; }
+    .correggi { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--linea); }
+    .correggi .piccolo { margin: 0 0 6px; }
+    .riga-scrivi { display: flex; gap: 8px; align-items: flex-end; }
+    .riga-scrivi textarea { flex: 1; resize: none; min-height: 48px; }
+    .barra-attesa.chiara { width: 100%; background: var(--accento-chiaro); margin: 10px 0; }
+    .barra-attesa.chiara div { background: var(--accento); }
+    .scelte li { display: block; border: 0; padding: 0; }
+    .scelte .scelta { width: 100%; text-align: left; font: inherit; color: inherit; background: none; border: 1px solid var(--linea); border-radius: 14px; padding: 12px; display: grid; gap: 6px; cursor: pointer; }
+    .scelte .scelta[aria-pressed="true"] { border-color: var(--accento); box-shadow: 0 0 0 1px var(--accento) inset; background: var(--accento-chiaro); }
+    .spunta-tonda { width: 24px; height: 24px; flex: none; border-radius: 50%; border: 2px solid var(--accento); display: inline-grid; place-items: center; }
+    .scelta[aria-pressed="true"] .spunta-tonda { background: var(--accento); color: var(--carta); }
+    .spunta-tonda .ico { width: 16px; height: 16px; stroke-width: 3; }
+    .consigliata { color: var(--accento); font-weight: 650; }
+    .giorno-archivio { display: flex; justify-content: space-between; align-items: baseline; margin: 16px 0 8px; font-size: 15px; font-weight: 650; }
+    .giorno-archivio small { color: var(--testo-2); font-weight: 600; font-variant-numeric: tabular-nums; }
+    .fotine .senza-foto { width: 100%; aspect-ratio: 1; border-radius: 14px; background: var(--tono); color: var(--accento); display: grid; place-items: center; }
+    .fotine .ora-fotina { color: var(--testo-2); font-weight: 500; }
+    .foto-grande { width: 100%; max-height: 46vh; object-fit: cover; border-radius: 16px; margin: 4px 0 12px; display: block; }
+    .pasti .mini-riga { width: 40px; height: 40px; }
+    .mini-riga.vuota { display: grid; place-items: center; background: var(--tono); color: var(--accento); } .mini-riga.vuota .ico { width: 18px; height: 18px; }
   </style>
 </head>
 <body>
